@@ -20,6 +20,8 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"strings"
+	"time"
 
 	authorization "k8s.io/api/authorization/v1"
 	capi "k8s.io/api/certificates/v1"
@@ -37,6 +39,10 @@ import (
 	"github.com/hsiaoairplane/kucero/pkg/pki/cert"
 	"github.com/hsiaoairplane/kucero/pkg/pki/signer"
 )
+
+// sanRetryInterval is how long to wait before re-checking a CSR whose SANs do
+// not match the addresses of the requesting node.
+const sanRetryInterval = time.Minute
 
 // CertificateSigningRequestSigningReconciler reconciles a CertificateSigningRequest object
 type CertificateSigningRequestSigningReconciler struct {
@@ -68,6 +74,7 @@ func recognizers() []csrRecognizer {
 // +kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests,verbs=get;list;watch
 // +kubebuilder:rbac:groups=certificates.k8s.io,resources=certificatesigningrequests/status,verbs=patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=core,resources=nodes,verbs=get
 
 func (r *CertificateSigningRequestSigningReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var csr capi.CertificateSigningRequest
@@ -79,6 +86,8 @@ func (r *CertificateSigningRequestSigningReconciler) Reconcile(ctx context.Conte
 		logrus.Info("CSR has been deleted. Ignoring")
 	case csr.Status.Certificate != nil:
 		logrus.Info("CSR has already been signed. Ignoring")
+	case isDeniedOrFailed(&csr):
+		logrus.Info("CSR has been denied or has failed. Ignoring")
 	default:
 		logrus.Info("Signing")
 		x509cr, err := cert.ParseCSR(csr.Spec.Request)
@@ -106,6 +115,19 @@ func (r *CertificateSigningRequestSigningReconciler) Reconcile(ctx context.Conte
 				logrus.Infof("CSR: %v", csr.ObjectMeta.Name)
 				logrus.Infof("X509v3 SAN DNS: %v", x509cr.DNSNames)
 				logrus.Infof("X509v3 SAN IP: %v", x509cr.IPAddresses)
+
+				nodeName := strings.TrimPrefix(csr.Spec.Username, nodeUserPrefix)
+				node, err := r.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				if err != nil {
+					return ctrl.Result{}, fmt.Errorf("error getting node %q: %v", nodeName, err)
+				}
+				if err := validateNodeSANs(node, x509cr); err != nil {
+					logrus.Warnf("Refusing to sign CSR %s: %v", csr.Name, err)
+					r.EventRecorder.Event(&csr, corev1.EventTypeWarning, "SigningRefused", err.Error())
+					// node addresses may not have been published yet, so check again later
+					return ctrl.Result{RequeueAfter: sanRetryInterval}, nil
+				}
+
 				logrus.Info("Approving csr")
 
 				// sign the csr before approve
