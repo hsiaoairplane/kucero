@@ -34,9 +34,14 @@ jobs:
 
       - name: Set release tag name
         if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.releaseVersion }}
         run: |
-          TAG_NAME=${{ github.event.inputs.releaseVersion }}
-          echo "TAG_NAME=${TAG_NAME}" >> $GITHUB_ENV
+          if [[ ! "${RELEASE_VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::releaseVersion is not a valid image tag"
+            exit 1
+          fi
+          echo "TAG_NAME=${RELEASE_VERSION}" >> "$GITHUB_ENV"
 
       - name: Docker meta
         id: meta
